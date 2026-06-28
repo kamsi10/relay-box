@@ -9,6 +9,7 @@ class Settings(BaseSettings):
     database_url: str = "postgresql+psycopg://relaybox:relaybox@localhost:5432/relaybox"
     redis_url: str = "redis://localhost:6379/0"
     api_key: str = "dev-relaybox-key"
+    webhook_secret: str = "dev-webhook-secret"
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8")
 
