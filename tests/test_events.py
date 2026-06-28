@@ -1,21 +1,12 @@
 from fastapi.testclient import TestClient
 
 from app.main import app
-from app.routes.deliveries import delivery_attempts
-from app.routes.endpoints import webhook_endpoints
-from app.routes.events import event_idempotency_index, events
 
 
 API_HEADERS = {"X-API-Key": "dev-relaybox-key"}
 
 
-def clear_event_state() -> None:
-    events.clear()
-    event_idempotency_index.clear()
-
-
 def test_create_event() -> None:
-    clear_event_state()
     client = TestClient(app)
 
     response = client.post(
@@ -41,9 +32,6 @@ def test_create_event() -> None:
 
 
 def test_create_event_with_idempotency_key_returns_same_event() -> None:
-    clear_event_state()
-    delivery_attempts.clear()
-    webhook_endpoints.clear()
     client = TestClient(app)
     headers = API_HEADERS | {"Idempotency-Key": "order-created-ord-123"}
     client.post(
@@ -62,17 +50,17 @@ def test_create_event_with_idempotency_key_returns_same_event() -> None:
         headers=headers,
         json={"type": "order.created", "data": {"order_id": "ord_123"}},
     )
+    deliveries_response = client.get("/deliveries", headers=API_HEADERS)
 
     assert first_response.status_code == 201
     assert second_response.status_code == 201
     assert first_response.json()["id"] == second_response.json()["id"]
     assert first_response.json()["idempotency_key"] == "order-created-ord-123"
-    assert len(events) == 1
-    assert len(delivery_attempts) == 1
+    assert len(client.get("/events", headers=API_HEADERS).json()) == 1
+    assert len(deliveries_response.json()) == 1
 
 
 def test_list_events() -> None:
-    clear_event_state()
     client = TestClient(app)
     client.post(
         "/events",
@@ -87,7 +75,6 @@ def test_list_events() -> None:
 
 
 def test_get_event() -> None:
-    clear_event_state()
     client = TestClient(app)
     create_response = client.post(
         "/events",
@@ -103,7 +90,6 @@ def test_get_event() -> None:
 
 
 def test_get_missing_event() -> None:
-    clear_event_state()
     client = TestClient(app)
 
     response = client.get("/events/missing", headers=API_HEADERS)
@@ -113,7 +99,6 @@ def test_get_missing_event() -> None:
 
 
 def test_missing_api_key_is_rejected() -> None:
-    clear_event_state()
     client = TestClient(app)
 
     response = client.get("/events")

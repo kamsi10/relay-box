@@ -3,23 +3,26 @@ from fastapi.testclient import TestClient
 
 from app.main import app
 from app.routes import deliveries
-from app.routes.deliveries import delivery_attempts
-from app.routes.endpoints import webhook_endpoints
-from app.routes.events import event_idempotency_index, events
 
 
 API_HEADERS = {"X-API-Key": "dev-relaybox-key"}
 
 
-def clear_state() -> None:
-    delivery_attempts.clear()
-    events.clear()
-    event_idempotency_index.clear()
-    webhook_endpoints.clear()
+def create_endpoint_and_event(client: TestClient) -> str:
+    client.post(
+        "/endpoints",
+        headers=API_HEADERS,
+        json={"url": "https://example.com/webhooks/orders"},
+    )
+    response = client.post(
+        "/events",
+        headers=API_HEADERS,
+        json={"type": "order.created", "data": {"order_id": "ord_123"}},
+    )
+    return response.json()["id"]
 
 
 def test_event_creation_queues_delivery_for_each_endpoint() -> None:
-    clear_state()
     client = TestClient(app)
     client.post(
         "/endpoints",
@@ -37,28 +40,23 @@ def test_event_creation_queues_delivery_for_each_endpoint() -> None:
         headers=API_HEADERS,
         json={"type": "order.created", "data": {"order_id": "ord_123"}},
     )
+    deliveries_response = client.get("/deliveries", headers=API_HEADERS)
 
     assert response.status_code == 201
     event_id = response.json()["id"]
-    assert len(delivery_attempts) == 2
-    assert {delivery.event_id for delivery in delivery_attempts} == {event_id}
-    assert {delivery.status for delivery in delivery_attempts} == {"queued"}
+    deliveries_body = deliveries_response.json()
+    assert len(deliveries_body) == 2
+    assert {delivery["event_id"] for delivery in deliveries_body} == {event_id}
+    assert {delivery["status"] for delivery in deliveries_body} == {"queued"}
+    assert {delivery["target_url"] for delivery in deliveries_body} == {
+        "https://example.com/webhooks/orders",
+        "https://example.org/webhooks/orders",
+    }
 
 
 def test_list_event_deliveries() -> None:
-    clear_state()
     client = TestClient(app)
-    client.post(
-        "/endpoints",
-        headers=API_HEADERS,
-        json={"url": "https://example.com/webhooks/orders"},
-    )
-    create_response = client.post(
-        "/events",
-        headers=API_HEADERS,
-        json={"type": "order.created", "data": {"order_id": "ord_123"}},
-    )
-    event_id = create_response.json()["id"]
+    event_id = create_endpoint_and_event(client)
 
     response = client.get(f"/events/{event_id}/deliveries", headers=API_HEADERS)
 
@@ -68,18 +66,8 @@ def test_list_event_deliveries() -> None:
 
 
 def test_list_all_deliveries() -> None:
-    clear_state()
     client = TestClient(app)
-    client.post(
-        "/endpoints",
-        headers=API_HEADERS,
-        json={"url": "https://example.com/webhooks/orders"},
-    )
-    client.post(
-        "/events",
-        headers=API_HEADERS,
-        json={"type": "order.created", "data": {"order_id": "ord_123"}},
-    )
+    create_endpoint_and_event(client)
 
     response = client.get("/deliveries", headers=API_HEADERS)
 
@@ -87,20 +75,42 @@ def test_list_all_deliveries() -> None:
     assert len(response.json()) == 1
 
 
-def test_attempt_delivery_marks_success(monkeypatch) -> None:
-    clear_state()
+def test_attempt_delivery_uses_delivery_target_url_snapshot(monkeypatch) -> None:
     client = TestClient(app)
-    client.post(
+    endpoint_response = client.post(
         "/endpoints",
         headers=API_HEADERS,
-        json={"url": "https://example.com/webhooks/orders"},
+        json={"url": "https://old.example.com/webhooks/orders"},
     )
+    endpoint_id = endpoint_response.json()["id"]
     client.post(
         "/events",
         headers=API_HEADERS,
         json={"type": "order.created", "data": {"order_id": "ord_123"}},
     )
-    delivery_id = delivery_attempts[0].id
+    delivery_id = client.get("/deliveries", headers=API_HEADERS).json()[0]["id"]
+    client.patch(
+        f"/endpoints/{endpoint_id}",
+        headers=API_HEADERS,
+        json={"url": "https://new.example.com/webhooks/orders"},
+    )
+
+    def fake_post(url: str, json: dict, headers: dict, timeout: float) -> httpx.Response:
+        assert url == "https://old.example.com/webhooks/orders"
+        return httpx.Response(status_code=204, text="")
+
+    monkeypatch.setattr(deliveries.httpx, "post", fake_post)
+
+    response = client.post(f"/deliveries/{delivery_id}/attempt", headers=API_HEADERS)
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "delivered"
+
+
+def test_attempt_delivery_marks_success(monkeypatch) -> None:
+    client = TestClient(app)
+    create_endpoint_and_event(client)
+    delivery_id = client.get("/deliveries", headers=API_HEADERS).json()[0]["id"]
 
     def fake_post(url: str, json: dict, headers: dict, timeout: float) -> httpx.Response:
         assert url == "https://example.com/webhooks/orders"
@@ -124,19 +134,9 @@ def test_attempt_delivery_marks_success(monkeypatch) -> None:
 
 
 def test_attempt_delivery_marks_failure_and_schedules_retry(monkeypatch) -> None:
-    clear_state()
     client = TestClient(app)
-    client.post(
-        "/endpoints",
-        headers=API_HEADERS,
-        json={"url": "https://example.com/webhooks/orders"},
-    )
-    client.post(
-        "/events",
-        headers=API_HEADERS,
-        json={"type": "order.created", "data": {"order_id": "ord_123"}},
-    )
-    delivery_id = delivery_attempts[0].id
+    create_endpoint_and_event(client)
+    delivery_id = client.get("/deliveries", headers=API_HEADERS).json()[0]["id"]
 
     def fake_post(url: str, json: dict, headers: dict, timeout: float) -> httpx.Response:
         assert headers["X-RelayBox-Signature"].startswith("sha256=")

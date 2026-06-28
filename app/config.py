@@ -6,7 +6,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
     app_name: str = "RelayBox"
     environment: str = "development"
-    database_url: str = "postgresql+psycopg://relaybox:relaybox@localhost:5432/relaybox"
+    database_url: str = "sqlite:///./relaybox.db"
     redis_url: str = "redis://localhost:6379/0"
     api_key: str = "dev-relaybox-key"
     webhook_secret: str = "dev-webhook-secret"

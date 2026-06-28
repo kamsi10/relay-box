@@ -2,10 +2,12 @@ from datetime import UTC, datetime
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, Header, HTTPException
+from sqlalchemy.orm import Session
 
 from app.auth import require_api_key
-from app.routes.deliveries import delivery_attempts, queue_delivery
-from app.routes.endpoints import webhook_endpoints
+from app.database import get_db
+from app.models import Event, WebhookEndpoint
+from app.routes.deliveries import queue_delivery
 from app.schemas import DeliveryAttemptRead, EventCreate, EventRead
 
 
@@ -15,20 +17,20 @@ router = APIRouter(
     dependencies=[Depends(require_api_key)],
 )
 
-events: list[EventRead] = []
-event_idempotency_index: dict[str, EventRead] = {}
-
 
 @router.post("", response_model=EventRead, status_code=201)
 def create_event(
     payload: EventCreate,
     idempotency_key: str | None = Header(default=None),
-) -> EventRead:
-    if idempotency_key and idempotency_key in event_idempotency_index:
-        return event_idempotency_index[idempotency_key]
+    db: Session = Depends(get_db),
+) -> Event:
+    if idempotency_key:
+        existing_event = db.query(Event).filter(Event.idempotency_key == idempotency_key).first()
+        if existing_event:
+            return existing_event
 
     created_at = datetime.now(UTC)
-    event = EventRead(
+    event = Event(
         id=str(uuid4()),
         type=payload.type,
         data=payload.data,
@@ -36,41 +38,44 @@ def create_event(
         idempotency_key=idempotency_key,
         created_at=created_at,
     )
-    events.append(event)
+    db.add(event)
 
-    if idempotency_key:
-        event_idempotency_index[idempotency_key] = event
+    endpoints = db.query(WebhookEndpoint).filter(WebhookEndpoint.is_active.is_(True)).all()
+    for endpoint in endpoints:
+        queue_delivery(
+            db=db,
+            delivery_id=str(uuid4()),
+            event_id=event.id,
+            endpoint_id=endpoint.id,
+            target_url=endpoint.url,
+            created_at=created_at,
+        )
 
-    for endpoint in webhook_endpoints:
-        if endpoint.is_active:
-            queue_delivery(
-                delivery_id=str(uuid4()),
-                event_id=event.id,
-                endpoint_id=endpoint.id,
-                created_at=created_at,
-            )
-
+    db.commit()
+    db.refresh(event)
     return event
 
 
 @router.get("", response_model=list[EventRead])
-def list_events() -> list[EventRead]:
-    return events
+def list_events(db: Session = Depends(get_db)) -> list[Event]:
+    return db.query(Event).all()
 
 
 @router.get("/{event_id}", response_model=EventRead)
-def get_event(event_id: str) -> EventRead:
-    for event in events:
-        if event.id == event_id:
-            return event
+def get_event(event_id: str, db: Session = Depends(get_db)) -> Event:
+    event = db.get(Event, event_id)
+    if not event:
+        raise HTTPException(status_code=404, detail="Event not found")
 
-    raise HTTPException(status_code=404, detail="Event not found")
+    return event
 
 
 @router.get("/{event_id}/deliveries", response_model=list[DeliveryAttemptRead])
-def list_event_deliveries(event_id: str) -> list[DeliveryAttemptRead]:
-    event_exists = any(event.id == event_id for event in events)
-    if not event_exists:
+def list_event_deliveries(event_id: str, db: Session = Depends(get_db)) -> list:
+    event = db.get(Event, event_id)
+    if not event:
         raise HTTPException(status_code=404, detail="Event not found")
 
-    return [delivery for delivery in delivery_attempts if delivery.event_id == event_id]
+    from app.models import DeliveryAttempt
+
+    return db.query(DeliveryAttempt).filter(DeliveryAttempt.event_id == event_id).all()

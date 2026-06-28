@@ -2,11 +2,13 @@ from datetime import UTC, datetime, timedelta
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy.orm import Session
 
 from app.auth import require_api_key
 from app.config import get_settings
-from app.routes.endpoints import webhook_endpoints
-from app.schemas import DeliveryAttemptRead, EventRead, WebhookEndpointRead
+from app.database import get_db
+from app.models import DeliveryAttempt, Event, WebhookEndpoint
+from app.schemas import DeliveryAttemptRead
 from app.signing import build_signature_headers
 
 
@@ -16,8 +18,6 @@ router = APIRouter(
     dependencies=[Depends(require_api_key)],
 )
 
-delivery_attempts: list[DeliveryAttemptRead] = []
-
 RETRY_DELAYS = [
     timedelta(minutes=1),
     timedelta(minutes=5),
@@ -26,15 +26,17 @@ RETRY_DELAYS = [
 
 
 @router.get("", response_model=list[DeliveryAttemptRead])
-def list_deliveries() -> list[DeliveryAttemptRead]:
-    return delivery_attempts
+def list_deliveries(db: Session = Depends(get_db)) -> list[DeliveryAttempt]:
+    return db.query(DeliveryAttempt).all()
 
 
 @router.post("/{delivery_id}/attempt", response_model=DeliveryAttemptRead)
-def attempt_delivery(delivery_id: str) -> DeliveryAttemptRead:
-    delivery = _find_delivery(delivery_id)
-    event = _find_event(delivery.event_id)
-    endpoint = _find_endpoint(delivery.endpoint_id)
+def attempt_delivery(
+    delivery_id: str,
+    db: Session = Depends(get_db),
+) -> DeliveryAttempt:
+    delivery = _find_delivery(db, delivery_id)
+    event = _find_event(db, delivery.event_id)
     settings = get_settings()
     attempted_at = datetime.now(UTC)
 
@@ -55,9 +57,11 @@ def attempt_delivery(delivery_id: str) -> DeliveryAttemptRead:
     )
 
     try:
-        response = httpx.post(endpoint.url, json=payload, headers=headers, timeout=5.0)
+        response = httpx.post(delivery.target_url, json=payload, headers=headers, timeout=5.0)
     except httpx.HTTPError as exc:
         _mark_failed(delivery, attempted_at, error=str(exc))
+        db.commit()
+        db.refresh(delivery)
         return delivery
 
     delivery.response_status_code = response.status_code
@@ -74,20 +78,25 @@ def attempt_delivery(delivery_id: str) -> DeliveryAttemptRead:
             error=f"Endpoint returned HTTP {response.status_code}",
         )
 
+    db.commit()
+    db.refresh(delivery)
     return delivery
 
 
 def queue_delivery(
     *,
+    db: Session,
     delivery_id: str,
     event_id: str,
     endpoint_id: str,
+    target_url: str,
     created_at: datetime,
-) -> DeliveryAttemptRead:
-    delivery = DeliveryAttemptRead(
+) -> DeliveryAttempt:
+    delivery = DeliveryAttempt(
         id=delivery_id,
         event_id=event_id,
         endpoint_id=endpoint_id,
+        target_url=target_url,
         status="queued",
         attempt_number=0,
         next_attempt_at=created_at,
@@ -97,37 +106,35 @@ def queue_delivery(
         error=None,
         created_at=created_at,
     )
-    delivery_attempts.append(delivery)
+    db.add(delivery)
     return delivery
 
 
-def _find_delivery(delivery_id: str) -> DeliveryAttemptRead:
-    for delivery in delivery_attempts:
-        if delivery.id == delivery_id:
-            return delivery
+def _find_delivery(db: Session, delivery_id: str) -> DeliveryAttempt:
+    delivery = db.get(DeliveryAttempt, delivery_id)
+    if not delivery:
+        raise HTTPException(status_code=404, detail="Delivery not found")
 
-    raise HTTPException(status_code=404, detail="Delivery not found")
-
-
-def _find_event(event_id: str) -> EventRead:
-    from app.routes.events import events
-
-    for event in events:
-        if event.id == event_id:
-            return event
-
-    raise HTTPException(status_code=404, detail="Event not found")
+    return delivery
 
 
-def _find_endpoint(endpoint_id: str) -> WebhookEndpointRead:
-    for endpoint in webhook_endpoints:
-        if endpoint.id == endpoint_id:
-            return endpoint
+def _find_event(db: Session, event_id: str) -> Event:
+    event = db.get(Event, event_id)
+    if not event:
+        raise HTTPException(status_code=404, detail="Event not found")
 
-    raise HTTPException(status_code=404, detail="Endpoint not found")
+    return event
 
 
-def _mark_failed(delivery: DeliveryAttemptRead, attempted_at: datetime, error: str) -> None:
+def _find_endpoint(db: Session, endpoint_id: str) -> WebhookEndpoint:
+    endpoint = db.get(WebhookEndpoint, endpoint_id)
+    if not endpoint:
+        raise HTTPException(status_code=404, detail="Endpoint not found")
+
+    return endpoint
+
+
+def _mark_failed(delivery: DeliveryAttempt, attempted_at: datetime, error: str) -> None:
     delivery.status = "failed"
     delivery.error = error
 
