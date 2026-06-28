@@ -13,3 +13,4 @@ build/
 *.egg-info/
 *.db
 *.db-journal
+STUDY_NOTES.md
