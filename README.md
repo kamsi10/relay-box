@@ -1,34 +1,67 @@
 # RelayBox
 
-RelayBox is a backend learning project: a webhook delivery platform that accepts events, stores them, and delivers them to registered webhook URLs using a local background worker.
+RelayBox is a local-first webhook delivery backend built with FastAPI, SQLite, SQLAlchemy, and a background worker.
 
-The project is intentionally local-first:
+It lets clients register webhook endpoints, submit events, and have those events delivered asynchronously with delivery tracking, retry scheduling, idempotency keys, and signed webhook payloads.
 
-- FastAPI for the HTTP API
-- SQLite for local persistence
-- SQLAlchemy for database models and queries
-- A separate worker process for background delivery attempts
-- pytest for automated tests
+## Why This Project
+
+Webhook delivery systems are common in payment platforms, notification systems, integration platforms, and internal event-driven services. RelayBox focuses on backend concerns that show up in real systems:
+
+- Durable event storage
+- Background processing
+- Delivery audit logs
+- Safe request retries with idempotency keys
+- HMAC-signed webhook payloads
+- Retry scheduling after failed deliveries
 
 ## Features
 
-- API-key protected endpoints
-- Webhook endpoint registration and deactivation
-- Event ingestion
-- Idempotency keys for safe client retries
-- Delivery attempt records
+- API-key authentication with `X-API-Key`
+- Webhook endpoint registration, lookup, update, and deactivation
+- Event ingestion with optional `Idempotency-Key`
+- SQLite persistence through SQLAlchemy models
+- Delivery attempt records with response metadata
+- Target URL snapshots for historical delivery accuracy
+- HMAC-SHA256 signatures on outbound webhook requests
 - Retry scheduling with backoff
-- Webhook signing with HMAC-SHA256
-- Debug webhook receiver for local testing
-- SQLite-backed persistence
-- Local background worker
+- Local background worker for due deliveries
+- Debug webhook receiver for local end-to-end demos
+- pytest coverage for API, delivery, signing, and worker behavior
 
-## Requirements
+## Tech Stack
 
 - Python 3.12+
-- Git
+- FastAPI
+- SQLite
+- SQLAlchemy
+- Pydantic
+- httpx
+- pytest
 
-## Setup
+## Architecture
+
+```txt
+Client
+  |
+  | POST /events
+  v
+FastAPI API
+  |
+  | stores event + queued delivery attempts
+  v
+SQLite database
+  ^
+  | scans due deliveries
+  |
+Background worker
+  |
+  | signed HTTP POST
+  v
+Webhook endpoint
+```
+
+## Getting Started
 
 Create and activate a virtual environment:
 
@@ -37,54 +70,57 @@ python3 -m venv .venv
 source .venv/bin/activate
 ```
 
-Install the project:
+Install dependencies:
 
 ```bash
 pip install -e ".[dev]"
 ```
 
-## Run The API
+Run tests:
 
-Terminal 1:
+```bash
+pytest
+```
+
+## Run Locally
+
+Start the API in one terminal:
 
 ```bash
 python -m uvicorn app.main:app --reload
 ```
 
-Open:
-
-- Health check: http://127.0.0.1:8000/health
-- Interactive API docs: http://127.0.0.1:8000/docs
-
-The API uses this local database by default:
-
-```txt
-relaybox.db
-```
-
-## Run The Worker
-
-Terminal 2:
+Start the worker in a second terminal:
 
 ```bash
 python -m app.worker
 ```
 
-The worker scans for due delivery attempts and sends webhooks in the background.
+Open the API docs:
 
-## API Key
+```txt
+http://127.0.0.1:8000/docs
+```
 
-Protected routes require this header:
+The app uses a local SQLite database file:
+
+```txt
+relaybox.db
+```
+
+## Authentication
+
+Protected endpoints require:
 
 ```txt
 X-API-Key: dev-relaybox-key
 ```
 
-## Local Demo Flow
+## Demo Flow
 
-1. Start the API.
-2. Start the worker.
-3. In `/docs`, create an endpoint:
+Use the interactive docs at `http://127.0.0.1:8000/docs`.
+
+1. Create a webhook endpoint:
 
 ```json
 {
@@ -93,7 +129,7 @@ X-API-Key: dev-relaybox-key
 }
 ```
 
-4. Create an event:
+2. Create an event:
 
 ```json
 {
@@ -105,15 +141,61 @@ X-API-Key: dev-relaybox-key
 }
 ```
 
-5. Wait a few seconds for the worker.
-6. Check `GET /debug/received-webhooks`.
+3. Wait a few seconds for the worker to process the queued delivery.
 
-You should see the delivered webhook payload.
+4. Check received webhook payloads:
 
-## Run Tests
+```txt
+GET /debug/received-webhooks
+```
+
+## API Overview
+
+```txt
+GET    /health
+POST   /endpoints
+GET    /endpoints
+GET    /endpoints/{endpoint_id}
+PATCH  /endpoints/{endpoint_id}
+POST   /events
+GET    /events
+GET    /events/{event_id}
+GET    /events/{event_id}/deliveries
+GET    /deliveries
+POST   /deliveries/{delivery_id}/attempt
+POST   /debug/webhook-receiver
+GET    /debug/received-webhooks
+```
+
+## Key Design Choices
+
+### Idempotency
+
+`POST /events` accepts an optional `Idempotency-Key` header. Reusing the same key returns the original event instead of creating duplicate events and duplicate delivery attempts.
+
+### Delivery Attempts
+
+Each event creates delivery attempt records for active endpoints. Delivery attempts store status, response codes, response bodies, error messages, attempt counts, and retry timing.
+
+### Target URL Snapshots
+
+Each delivery stores a `target_url` snapshot. This preserves the exact destination used for that delivery even if the endpoint URL changes later.
+
+### Webhook Signing
+
+Outbound webhook requests include:
+
+```txt
+X-RelayBox-Event-Id
+X-RelayBox-Signature
+```
+
+The signature is generated with HMAC-SHA256 so receivers can verify payload authenticity.
+
+## Testing
 
 ```bash
 pytest
 ```
 
-Tests use a temporary in-memory SQLite database, so they do not affect `relaybox.db`.
+Tests use an in-memory SQLite database, so they do not modify the local `relaybox.db` file.
